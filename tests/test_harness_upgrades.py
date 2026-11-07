@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import evaluate as ev
+import generate as gen
 
 
 class SamplerParity(unittest.TestCase):
@@ -22,7 +23,7 @@ class SamplerParity(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         args = ev.build_parser().parse_args(fixture.argv() + ["--top-k", "-1"])
-        self.assertEqual(ev._sampler_settings(args, args.seed)["top_k"], 0,
+        self.assertEqual(gen._sampler_settings(args, args.seed)["top_k"], 0,
                          "the server reports its normalized disabled top-k value")
 
     def test_request_neutralizes_extra_stages_and_keys_them(self):
@@ -42,13 +43,13 @@ class SamplerParity(unittest.TestCase):
             return {"choices": [{"finish_reason": "stop", "message": {"content": "okay"}}],
                     "generation_settings": {**settings, "server_extra": 42}}
 
-        with mock.patch.object(ev, "_host", return_value={}), \
-             mock.patch.object(ev, "_command_text", return_value="version: fake"), \
+        with mock.patch.object(gen, "_host", return_value={}), \
+             mock.patch.object(gen, "_command_text", return_value="version: fake"), \
              mock.patch.object(ev.subprocess, "Popen"), \
-             mock.patch.object(ev, "_wait_for_completion"), \
-             mock.patch.object(ev, "_assert_metal"), \
-             mock.patch.object(ev, "_stream_completion", side_effect=reply):
-            self.assertEqual(ev.command_run(args), 0)
+             mock.patch.object(gen, "_wait_for_completion"), \
+             mock.patch.object(gen, "_assert_metal"), \
+             mock.patch.object(gen, "_stream_completion", side_effect=reply):
+            self.assertEqual(gen.command_run(args), 0)
         neutrals = {"repeat_penalty": 1.0, "dry_multiplier": 0, "xtc_probability": 0,
                     "typical_p": 1.0, "min_p": 0, "frequency_penalty": 0,
                     "dynatemp_range": 0, "mirostat": 0, "top_n_sigma": -1,
@@ -62,18 +63,18 @@ class SamplerParity(unittest.TestCase):
                             for k, v in neutrals.items()))
 
     def test_server_sampler_mismatch_is_refused(self):
-        self.assertTrue(callable(getattr(ev, "_verify_sampler", None)), "runtime verification is required")
+        self.assertTrue(callable(getattr(gen, "_verify_sampler", None)), "runtime verification is required")
         with self.assertRaisesRegex(ValueError, "repeat_penalty"):
-            ev._verify_sampler({"repeat_penalty": 1.1}, {"repeat_penalty": 1.0})
+            gen._verify_sampler({"repeat_penalty": 1.1}, {"repeat_penalty": 1.0})
         with self.assertRaisesRegex(ValueError, "missing"):
-            ev._verify_sampler({}, {"repeat_penalty": 1.0})
-        ev._verify_sampler({"top_p": 0.80000001}, {"top_p": 0.8})
+            gen._verify_sampler({}, {"repeat_penalty": 1.0})
+        gen._verify_sampler({"top_p": 0.80000001}, {"top_p": 0.8})
 
     def test_integer_sampler_fields_must_match_exactly(self):
         with self.assertRaisesRegex(ValueError, "seed"):
-            ev._verify_sampler({"seed": 20260902}, {"seed": 20260901})
+            gen._verify_sampler({"seed": 20260902}, {"seed": 20260901})
         with self.assertRaisesRegex(ValueError, "repeat_last_n"):
-            ev._verify_sampler({"repeat_last_n": 1000001}, {"repeat_last_n": 1000000})
+            gen._verify_sampler({"repeat_last_n": 1000001}, {"repeat_last_n": 1000000})
 
 
 class MetalGate(unittest.TestCase):
@@ -86,7 +87,7 @@ class MetalGate(unittest.TestCase):
                 error = None
                 with mock.patch.object(ev.subprocess, "run", return_value=result):
                     try:
-                        ev._assert_metal(log, "fake-server")
+                        gen._assert_metal(log, "fake-server")
                     except RuntimeError as caught:
                         error = str(caught)
                 self.assertIsNone(error, devices)
@@ -94,7 +95,7 @@ class MetalGate(unittest.TestCase):
                 result = subprocess.CompletedProcess([], 0, devices, "")
                 with mock.patch.object(ev.subprocess, "run", return_value=result):
                     with self.assertRaisesRegex(RuntimeError, "refusing CPU/BLAS"):
-                        ev._assert_metal(log, "fake-server")
+                        gen._assert_metal(log, "fake-server")
 
 
 class UsableTally(unittest.TestCase):
@@ -221,18 +222,18 @@ class RunSpeed(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         args = ev.build_parser().parse_args(fixture.argv())
         observations = []
-        with mock.patch.object(ev, "reuse_key", return_value={}), \
-             mock.patch.object(ev, "_wait_for_completion"), mock.patch.object(ev, "_assert_metal"), \
+        with mock.patch.object(gen, "reuse_key", return_value={}), \
+             mock.patch.object(gen, "_wait_for_completion"), mock.patch.object(gen, "_assert_metal"), \
              mock.patch.object(ev.subprocess, "Popen") as process, \
              mock.patch.object(ev.concurrent.futures, "ThreadPoolExecutor") as pool:
             pool.return_value.__enter__.return_value.map.side_effect = KeyboardInterrupt
             pool.return_value.__exit__.side_effect = lambda *unused: observations.append(process.return_value.terminate.called)
             with self.assertRaises(KeyboardInterrupt):
-                ev.command_run(args)
+                gen.command_run(args)
         self.assertEqual(observations, [True], "interrupt must not wait for the request timeout")
 
     def test_stream_stops_runaway_and_preserves_partial_output_and_slot_settings(self):
-        self.assertTrue(callable(getattr(ev, "_stream_completion", None)), "run must consume SSE incrementally")
+        self.assertTrue(callable(getattr(gen, "_stream_completion", None)), "run must consume SSE incrementally")
         phrase = "one two three four five six seven eight nine ten eleven twelve "
         body = {"seed": 123, "id_slot": 0}
         events = [{"choices": [{"delta": {"content": phrase}, "finish_reason": None}]}] * 10
@@ -244,8 +245,8 @@ class RunSpeed(unittest.TestCase):
                 if isinstance(request, str):
                     return io.BytesIO(b'[{"id":0,"params":{"seed":123,"server_extra":42}}]')
                 return response
-            with mock.patch.object(ev.urllib.request, "urlopen", side_effect=open_url):
-                result = ev._stream_completion("http://fake/v1/chat/completions", body, 10, threshold)
+            with mock.patch.object(gen.urllib.request, "urlopen", side_effect=open_url):
+                result = gen._stream_completion("http://fake/v1/chat/completions", body, 10, threshold)
             self.assertTrue(response.closed)
             choice = result["choices"][0]
             self.assertEqual(choice["finish_reason"], finish)
@@ -254,7 +255,7 @@ class RunSpeed(unittest.TestCase):
                 self.assertEqual(result["generation_settings"]["server_extra"], 42)
 
     def test_stream_final_metadata_reasoning_usage_and_errors(self):
-        self.assertTrue(callable(getattr(ev, "_stream_completion", None)), "run must preserve SSE metadata")
+        self.assertTrue(callable(getattr(gen, "_stream_completion", None)), "run must preserve SSE metadata")
         events = [
             {"choices": [{"delta": {"reasoning_content": "thought"}, "finish_reason": None}]},
             {"choices": [{"delta": {"content": "visible answer"}, "finish_reason": None}]},
@@ -263,14 +264,14 @@ class RunSpeed(unittest.TestCase):
             {"choices": [], "usage": {"completion_tokens": 9}, "timings": {"predicted_per_second": 4}},
         ]
         raw = "".join("data: " + json.dumps(event) + "\n\n" for event in events) + "data: [DONE]\n\n"
-        with mock.patch.object(ev.urllib.request, "urlopen", return_value=io.BytesIO(raw.encode())):
-            result = ev._stream_completion("http://fake/v1/chat/completions", {}, 10, 6)
+        with mock.patch.object(gen.urllib.request, "urlopen", return_value=io.BytesIO(raw.encode())):
+            result = gen._stream_completion("http://fake/v1/chat/completions", {}, 10, 6)
         self.assertEqual(result["choices"][0]["message"], {"content": "visible answer", "reasoning_content": "thought"})
         self.assertEqual(result["generation_settings"], {"seed": 1})
         self.assertEqual(result["usage"]["completion_tokens"], 9)
         self.assertEqual(result["timings"]["predicted_per_second"], 4)
-        with mock.patch.object(ev.urllib.request, "urlopen", return_value=io.BytesIO(b'data: {"error":"bad request"}\n\n')):
-            result = ev._stream_completion("http://fake/v1/chat/completions", {}, 10, 6)
+        with mock.patch.object(gen.urllib.request, "urlopen", return_value=io.BytesIO(b'data: {"error":"bad request"}\n\n')):
+            result = gen._stream_completion("http://fake/v1/chat/completions", {}, 10, 6)
         self.assertEqual(result["error"], "bad request")
 
     def test_parallel_runs_keep_order_seed_context_and_suppress_speed_claims(self):
@@ -295,15 +296,15 @@ class RunSpeed(unittest.TestCase):
             with lock:
                 active -= 1
             return {"choices": [{"finish_reason": "stop", "message": {"content": "A usable response"}}],
-                    "generation_settings": ev._sampler_settings(args, body["seed"]),
+                    "generation_settings": gen._sampler_settings(args, body["seed"]),
                     "timings": {"predicted_per_second": 100}}
 
-        with mock.patch.object(ev, "_host", return_value={}), \
-             mock.patch.object(ev, "_command_text", return_value="version: fake"), \
+        with mock.patch.object(gen, "_host", return_value={}), \
+             mock.patch.object(gen, "_command_text", return_value="version: fake"), \
              mock.patch.object(ev.subprocess, "Popen") as popen, \
-             mock.patch.object(ev, "_wait_for_completion"), mock.patch.object(ev, "_assert_metal"), \
-             mock.patch.object(ev, "_stream_completion", side_effect=reply):
-            self.assertEqual(ev.command_run(args), 0)
+             mock.patch.object(gen, "_wait_for_completion"), mock.patch.object(gen, "_assert_metal"), \
+             mock.patch.object(gen, "_stream_completion", side_effect=reply):
+            self.assertEqual(gen.command_run(args), 0)
         self.assertEqual(peak, 2)
         command = popen.call_args.args[0]
         self.assertEqual(command[command.index("-np") + 1], "2")
@@ -356,7 +357,7 @@ class RunSpeed(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                result = ev._stream_completion(f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                result = gen._stream_completion(f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
                                                {"seed": 123, "id_slot": 0}, 5)
                 self.assertEqual(result["choices"][0]["finish_reason"], "runaway_stopped")
                 self.assertTrue(disconnected.wait(2), "server must observe the cancelled stream")

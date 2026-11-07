@@ -2,6 +2,12 @@
 
 This command line harness runs GGUF models through `llama-server`, records JSONL results, mechanically checks meeting analysis outputs, and can ask the Codex CLI for a blind review grounded in the input. It accepts exact request files for ten jobs and keeps the three-message prompt/transcript path for summary and notes.
 
+`generate.py` owns message building, run argument defaults, server and sampler
+controls, streaming, request cases, run records and reuse provenance. `evaluate.py`
+keeps scoring, judging, the CLI and utility commands; existing
+`python3 evaluate.py run ...` commands are unchanged. Scorer and judge changes
+therefore leave generation keys intact.
+
 ## Requirements
 
 - Python 3.11 or newer, using only the standard library
@@ -148,8 +154,8 @@ or JSON whitespace changes the key. For these records, `prompt_sha256` hashes th
 request file, and `score` and `judge` require the matching `--request-file`; a byte
 mismatch is refused before scoring or external judging. Records also store full
 `request_messages`, so treat results with the same privacy as inputs. Legacy key
-fields retain their meanings; updating evaluate.py changes its own hash and
-therefore invalidates earlier keys as it did before.
+fields retain their meanings; only `generate.py` is hashed for generation code,
+so editing the scorer does not invalidate stored arms.
 
 ## Contracts and checks for every job
 
@@ -299,6 +305,8 @@ without strict mode. Abstention still needs human review. When a language is
 expected, the scorer checks detectable heading language and copied prompt headings
 whose source language differs. Short or ambiguous headings can escape detection. Keep using
 `--translated-headings` for the existing summary/notes copied-heading check.
+Use `--headings-file` when the prompt names headings inline; the scorer only
+extracts standalone `## ` lines from prompts and does not infer headings from prose.
 
 ### Evaluating every on-device job
 
@@ -343,16 +351,39 @@ keeps aggregate findings null.
 
 When `--context` is given, the file's contents replace the generated line built from `--duration`, `--app-user`, and `--language`. Those flags are still required but are not sent. The response language the model sees is whatever the context file says, so a non-English arm needs its own context file; changing `--language` alone does nothing.
 
-Test at least one non-English transcript. Wrong-language and mixed-language output is a defect class an English-only evaluation cannot see. `fixtures/context.de.example.txt` is a German context that asks for German throughout, headings included. Score such an arm with `--translated-headings`:
+Test at least one non-English transcript. Wrong-language and mixed-language output is a defect class an English-only evaluation cannot see. `fixtures/context.de.example.txt` is a German context that asks for German throughout, headings included. For summary or notes prompts with inline heading definitions, save an explicit heading contract, for example `headings.json`:
+
+```json
+{"intent": "notes", "headings": ["Overview", "Key Points", "Action Items"]}
+```
+
+The file must contain exactly `intent` (`summary` or `notes`) and `headings` (a
+list of non-empty strings; an empty list explicitly requires no headings). Its
+intent must match every scored record or scoring exits 2. When supplied, it is
+the sole source of expected H2 names for missing-section diagnostics, notes
+required-section checks and copied-heading checks. Rows report
+`required_sections_source: "headings_file"`. Without the flag, prompt-based
+behavior and output remain unchanged; prose and JSON examples are not parsed
+for heading names. The prompt still supplies prompt-leak evidence.
+
+Score the non-English arm with both flags:
 
 ```sh
 python3 evaluate.py score --translated-headings \
+  --headings-file headings.json \
   --prompt-file fixtures/notes/prompt.txt \
   --transcript /path/to/german.txt --out results/de/notes/mechanical.json \
   results/de/notes/candidate.runs.jsonl results/de/notes/incumbent.runs.jsonl
 ```
 
-With that flag, an H2 heading copied verbatim from the prompt is listed in `untranslated_headings` and makes the run structurally bad, and notes need as many sections as the prompt names instead of its literal English names, which correctly translated output can never match. The check only catches copied prompt headings. Read the output for English prose, English sub-headings, or a heading that happens to be the same word in both languages. If your prompt names its sections in English while the context asks for another language, the prompt itself is ambiguous, and both arms usually show it; compare the arms before blaming one model.
+With `--translated-headings`, an output H2 matching an expected English heading
+after case folding is listed in `untranslated_headings` and makes the run
+structurally bad. Notes require at least as many distinct sections as the heading
+source names, since translated names cannot match the literal English names;
+`missing_sections` is null in this mode. Without `--translated-headings`, missing
+sections use the expected names and notes require those names. Summary missing
+sections remain diagnostic only. Read the output for English prose, English
+sub-headings, or a heading that happens to be the same word in both languages.
 
 ## Read the results
 
@@ -403,16 +434,41 @@ terminating the owned server on interruption also reduce avoidable waiting or I/
 
 ## Reuse a stored arm
 
-Re-running the same incumbent for every candidate is slow. After all trials finish without an error, `run` writes `<label>.manifest.json` with a `reuse_key` and its SHA-256; a new run first removes any earlier manifest for its label, so a failed or interrupted run leaves none. The key covers the host, the `llama-server` version and the hashes of the binary and the shared libraries beside it (after resolving a symlinked `--server`), the `evaluate.py` hash, the model hash, the prompt, grammar, and transcript hashes, a hash of the exact messages sent (so it follows the context file, or `--duration`, `--app-user`, and `--language` when there is none), the template kwargs, sampling, `--n-ctx`, `--max-tokens`, `--batch`, `--gpu-layers`, `--require-metal`, `--swa-full`, the starting seed, and the trial count. Hashing the model reads the whole file once.
+Re-running the same incumbent for every candidate is slow. After all trials finish without an error, `run` writes `<label>.manifest.json` with `schema_version: 2`, a `reuse_key` and its SHA-256; a new run first removes any earlier manifest for its label, so a failed or interrupted run leaves none. The key covers the host, the `llama-server` version and the hashes of the binary and the shared libraries beside it (after resolving a symlinked `--server`), the `generate.py` hash (`generation_code_sha256`), the model hash, the prompt, grammar, and transcript hashes, a hash of the exact messages sent (so it follows the context file, or `--duration`, `--app-user`, and `--language` when there is none), the template kwargs, sampling, `--n-ctx`, `--max-tokens`, `--batch`, `--gpu-layers`, `--require-metal`, `--swa-full`, the starting seed, and the trial count. Hashing the model reads the whole file once.
 
 The key now also includes every requested sampler control and the runaway-stop
 configuration, plus `parallel` when N > 1; serial mode adds no parallel key field.
-This changes old keys, as does the harness file hash. Runtime settings are kept
+Changing these controls or generation code changes the key. Runtime settings are kept
 outside the key, since `--key-only` starts no server; only settings verified against
 the keyed sampler controls can produce a reuse manifest. Disabled stages' secondary
 parameters and other server-reported settings remain in the full runtime report.
 
-To check whether a stored arm can stand in, run the same `run` command with `--key-only`, which prints the requested reuse key without starting the server, and compare `reuse_key_sha256` with the stored manifest's. Reuse the stored `*.runs.jsonl` only when they are equal. Any difference, including an edited prompt or a newer `evaluate.py`, means running it again. Always re-run `score` and `judge`, and never use a reused arm's timings as speed evidence.
+Run the same `run` command with `--key-only` and redirect its manifest JSON to a
+file, without starting the server. Search one or more stores with:
+
+```sh
+# requested.manifest.json is the output of your run command with --key-only.
+python3 evaluate.py find-reuse --key requested.manifest.json \
+  --store results --store /path/to/archived-results
+```
+
+`--key` also accepts an existing `<label>.manifest.json`. `find-reuse` searches
+each store recursively for `*.manifest.json` and prints one matching manifest
+path per line, with diagnostics only on stderr. It exits 0 for any matches, 1
+for none, and 2 for usage or IO errors (including malformed manifest JSON).
+Reuse the matching arm's `*.runs.jsonl` only when its full key matches.
+
+Older manifests (implicit schema 1) carry `evaluate_py_sha256`. The audited
+`LEGACY_GENERATION_EQUIVALENTS` table in `evaluate.py` maps only historical
+harness blobs whose complete generation paths were proved equivalent to a
+specific `generate.py` SHA-256. A legacy match substitutes just that field;
+every other key field must still be equal. Unknown hashes and versions with
+different generation paths are refused. The comment beside the table records
+the proof method and commits; its destination hashes are pinned, so future
+generation changes cannot silently reuse these old arms. Raw `reuse_key_sha256`
+values differ across schemas even for equivalent arms; use `find-reuse` for
+that comparison. Changes confined to scoring or judging preserve the new key.
+Always re-run `score` and `judge`, and never use a reused arm's timings as speed evidence.
 
 ## Shell notes
 

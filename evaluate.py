@@ -14,555 +14,103 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
-import hashlib
 import html
 import io
 import json
-import math
+import os
 import pathlib
-import platform
-import queue
 import re
-import socket
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-import urllib.error
-import urllib.request
 import unicodedata
 import xml.etree.ElementTree as ET
 
 
-ACK = "I am ready to assist you. Please provide the transcript and any relevant context."
+from generate import (
+    _command_text, _read_utf8, _repetition, _sha256_text, _version_lines,
+    add_run_parser, build_messages, command_run, load_requests,
+)
+
 DEFAULT_JUDGE_MODEL = "gpt-6.1-sol"
 
 
-def build_messages(
-    prompt: str,
-    transcript: str,
-    duration: str,
-    app_user: str,
-    language: str,
-    context: str | None,
-) -> list[dict[str, str]]:
-    dynamic = context or (
-        f"The app user is {app_user}. The session lasted {duration}. "
-        f"Respond in {language}."
-    )
-    return [
-        {"role": "user", "content": prompt},
-        {"role": "assistant", "content": ACK},
-        {
-            "role": "user",
-            "content": f"{dynamic}\n\n<transcript>{transcript}</transcript> /no_think",
-        },
-    ]
+# Audited against 3b4be16 (the pre-split blob): git log -- evaluate.py, then git show
+# and diff/AST-compare command_run's complete local call closure, ACK, imported
+# bindings, INTENTS' kind/legacy fields, and build_parser's run statements.
+# All were identical at 7ca75b8, 92624d5, d7e26db, 1714c38, c126de9, 28431b0,
+# b0d8cd2, 9e8cde6, 7a75bb3, 3b4be16; only scoring/judging/self-test code differs.
+# b0d8cd2 and 7a75bb3 have the same evaluate.py bytes. Exclude 8dc7f04 and older:
+# _verify_sampler differs there. The move preserves those paths, except replacing
+# the code hash field and adding manifest schema_version=2 (legacy is implicit 1).
+# Pin the destination digest literally: never equate old runs to future generation
+# changes by computing this value from the current generate.py at runtime.
+LEGACY_GENERATION_EQUIVALENTS = {
+    "85f82b7a2789e910a5add896ea3e26e8809b109936df787e01479a569543f209":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+    "1fbcd5ebbb8ec06115041696cf489835595532e4017064e53c364e83ca840dcd":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+    "9a6830961157cf8b3ef240265fd01b7ef0d5cbafcdf387c97a4b37bcccb7c588":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+    "9073a3d68e5ba920a3f71ba25833e0273dafdafbfd6001e273c4fbb918c15510":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+    "8858a0a578d32588b06f16c424c746e4420686d0d72ff785061203b31e14d39a":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+    "a3240af49c97047995f575c155bb203ff213bfca30de7252e81e1a863c5e63d4":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+    "5cc28d3192587fe26dd751ee66323602017a592f869c6b75cf6bf9148b6adfb4":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+    "01937a5c29d2599f77976ca88f50187c1275add3206c1d8dbeb46e468e58e689":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+    "b1b7451879db3b6f6d74106be14f6e526edc125c98b02ea324f9d6223f87ec78":
+        "43897d2bea0f1a594290b06f1efa71c0902d7799ed492660d34cd8d3bf04e568",
+}
 
 
-def _sha256_text(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+def _manifest_key(path: pathlib.Path) -> dict:
+    manifest = json.loads(_read_utf8(path))
+    if (not isinstance(manifest, dict) or not isinstance(manifest.get("reuse_key"), dict)
+            or not manifest["reuse_key"]):
+        raise ValueError(f"{path}: expected a manifest with a non-empty reuse_key object")
+    return manifest["reuse_key"]
 
 
-def _read_utf8(path: str | pathlib.Path) -> str:
-    return pathlib.Path(path).read_bytes().decode("utf-8")
+def command_find_reuse(args: argparse.Namespace) -> int:
+    requested = _manifest_key(pathlib.Path(args.key))
+    matches = []
+    seen = set()
 
+    def walk_error(error: OSError) -> None:
+        raise error
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _post_json(url: str, body: dict, timeout: float) -> dict:
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {error.code}: {detail[:500]}") from error
-
-
-def _stream_completion(url: str, body: dict, timeout: float, runaway_repeats: int = 6,
-                       runaway_ngram: int = 12, runaway_tail: int = 512) -> dict:
-    request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
-                                     headers={"Content-Type": "application/json"})
-    result = {"choices": [{"finish_reason": None, "message": {"content": "", "reasoning_content": ""}}]}
-    choice = result["choices"][0]
-    parts = {"content": [], "reasoning_content": []}
-    tails = {"content": "", "reasoning_content": ""}
-    deadline = time.monotonic() + timeout
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        for line in response:
-            if time.monotonic() > deadline:
-                result["error"] = "stream request timeout"
-                break
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                break
-            event = json.loads(data)
-            for field in ("usage", "timings", "error"):
-                if field in event:
-                    result[field] = event[field]
-            settings = event.get("generation_settings", event.get("__verbose", {}).get("generation_settings"))
-            if settings is not None:
-                result["generation_settings"] = settings
-            delta_choice = _first_choice(event)
-            if delta_choice.get("finish_reason") is not None:
-                choice["finish_reason"] = delta_choice["finish_reason"]
-            runaway = False
-            for field in parts:
-                text = (delta_choice.get("delta") or {}).get(field) or ""
-                parts[field].append(text)
-                if text and runaway_repeats:
-                    # Bound detection work; the separate fragments retain the exact output.
-                    tails[field] = tails[field] + text
-                    words = tails[field].split()
-                    if len(words) > runaway_tail:
-                        tails[field] = " ".join(words[-runaway_tail:]) + (" " if tails[field][-1:].isspace() else "")
-                    runaway |= _repetition(tails[field], runaway_ngram)[1] >= runaway_repeats
-            if runaway:
-                choice["finish_reason"] = "runaway_stopped"
-                # Fixed worker slots make this snapshot belong to this still-open trial.
-                try:
-                    with urllib.request.urlopen(url.split("/v1/")[0] + "/slots", timeout=min(timeout, 5)) as slots:
-                        result["generation_settings"] = next(slot["params"] for slot in json.load(slots)
-                            if slot["id"] == body["id_slot"])
-                    result["generation_settings_source"] = "slots"
-                except (OSError, ValueError, KeyError, StopIteration) as error:
-                    result["error"] = f"runaway sampler snapshot failed: {error}"
-                break  # Closing the response cancels generation on the server.
-            if result.get("error") is not None:
-                break
-    choice["message"] = {field: "".join(fragments) for field, fragments in parts.items()}
-    return result
-
-
-def _wait_for_completion(url: str, kwargs: dict, process: subprocess.Popen, timeout: int) -> None:
-    deadline = time.monotonic() + timeout
-    body = {
-        "messages": [{"role": "user", "content": "Reply OK."}],
-        "max_tokens": 1,
-        "temperature": 0,
-        "cache_prompt": False,
-        "stream": False,
-    }
-    if kwargs:
-        body["chat_template_kwargs"] = kwargs
-    last_error = "server did not answer"
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"llama-server exited {process.returncode} while loading")
-        try:
-            response = _post_json(url, body, 15)
-            if response.get("choices"):
-                return
-            last_error = f"completion had no choices: {response}"
-        except Exception as error:  # readiness failures are retried until the deadline
-            last_error = str(error)
-        time.sleep(2)
-    raise RuntimeError(f"llama-server readiness timeout: {last_error}")
-
-
-def _assert_metal(log_path: pathlib.Path, server: str | None = None) -> None:
-    """Refuse to measure unless a real Metal device is present and no fallback fired.
-
-    llama-server does NOT print device/backend lines into its captured stdout+stderr at
-    default verbosity, so grepping its log for "GPU name:" fails on every healthy run.
-    The authoritative source is the binary's own `--list-devices`, which prints e.g.
-    "MTL0: Apple ... (... MiB)" and "(none)" when no accelerator exists.
-    The server log is still scanned, but only for explicit fallback markers.
-    """
-    log = log_path.read_text(encoding="utf-8", errors="replace")
-    bad = ("failed to create command queue", "GPU name: (null)", "falling back to CPU")
-    hit = next((marker for marker in bad if marker in log), None)
-    if hit:
-        raise RuntimeError(
-            f"Metal fallback marker {hit!r} in {log_path}; refusing CPU/BLAS numbers."
-        )
-    if server is None:
-        return
-    listing = subprocess.run(
-        [server, "--list-devices"], capture_output=True, text=True, timeout=120
-    )
-    devices = f"{listing.stdout}\n{listing.stderr}"
-    if not re.search(r"^\s*(?:-\s*)?MTL\d+\s*:.*Apple", devices, re.IGNORECASE | re.MULTILINE):
-        raise RuntimeError(
-            "no Apple Metal device in `--list-devices`; refusing CPU/BLAS fallback.\n"
-            f"{devices.strip()[:500]}"
-        )
-
-
-def _file_sha256(path: str | pathlib.Path) -> str:
-    digest = hashlib.sha256()
-    with pathlib.Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _command_text(command: list[str]) -> str | None:
-    try:
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return f"{completed.stdout}{completed.stderr}".strip()[:500] or None
-
-
-def _version_lines(text: str | None) -> str | None:
-    # Keep only the build identity; device-init lines carry free-memory figures that vary.
-    lines = [
-        line.strip()
-        for line in (text or "").splitlines()
-        if re.match(r"^\s*(version:|built with)", line)
-    ]
-    return "\n".join(lines) or None
-
-
-def _host() -> dict:
-    host = {"platform": platform.platform(), "machine": platform.machine()}
-    if sys.platform == "darwin":
-        for key, command in (
-            ("model", ["sysctl", "-n", "hw.model"]),
-            ("cpu", ["sysctl", "-n", "machdep.cpu.brand_string"]),
-            ("memory_bytes", ["sysctl", "-n", "hw.memsize"]),
-            ("os_build", ["sw_vers", "-buildVersion"]),
-        ):
-            host[key] = _command_text(command)
-    return host
-
-
-def reuse_key(
-    args: argparse.Namespace,
-    prompt: str,
-    grammar: str | None,
-    messages: list[dict[str, str]],
-    transcript: str,
-    kwargs: dict,
-) -> dict:
-    """Everything that must match before stored run records may stand in for a new run."""
-    # Resolve symlinks: the loader finds shared libraries beside the real binary.
-    server = pathlib.Path(args.server).resolve()
-    libraries = sorted(server.parent.glob("lib*.dylib")) + sorted(server.parent.glob("lib*.so*"))
-    return {
-        "host": _host(),
-        "server_version": _version_lines(_command_text([str(server), "--version"])),
-        "server_sha256": _file_sha256(server),
-        "server_libraries_sha256": {path.name: _file_sha256(path) for path in libraries},
-        "evaluate_py_sha256": _file_sha256(__file__),
-        "model_sha256": _file_sha256(args.model),
-        "intent": args.intent,
-        "prompt_sha256": _sha256_text(prompt),
-        "grammar_sha256": _sha256_text(grammar) if grammar is not None else None,
-        # The rendered messages cover --context, or --duration/--app-user/--language without it.
-        "messages_sha256": _sha256_text(json.dumps(messages, ensure_ascii=False)),
-        "transcript_sha256": _sha256_text(transcript),
-        "chat_template_kwargs": json.dumps(kwargs, sort_keys=True),
-        "temperature": args.temperature,
-        "top_p": args.top_p,
-        "top_k": args.top_k,
-        "min_p": args.min_p,
-        "presence_penalty": args.presence_penalty,
-        "sampler_settings": _sampler_settings(args, args.seed),
-        "n_ctx": args.n_ctx,
-        "max_tokens": args.max_tokens,
-        "batch": args.batch,
-        "gpu_layers": args.gpu_layers,
-        "require_metal": args.require_metal,
-        "swa_full": args.swa_full,
-        "seed": args.seed,
-        "trials": args.trials,
-    }
-
-
-def _sampler_settings(args: argparse.Namespace, seed: int) -> dict:
-    # Neutral values verified against llama-server's request schema and generation_settings.
-    return {"temperature": args.temperature, "top_p": args.top_p, "top_k": max(0, args.top_k),
-            "presence_penalty": args.presence_penalty, "seed": seed, "min_p": args.min_p,
-            "repeat_last_n": args.n_ctx, "repeat_penalty": 1.0, "frequency_penalty": 0.0,
-            "dry_multiplier": 0.0, "xtc_probability": 0.0, "typical_p": 1.0,
-            "dynatemp_range": 0.0, "mirostat": 0, "top_n_sigma": -1.0,
-            "adaptive_target": -1.0}
-
-
-def _verify_sampler(reported: dict, requested: dict) -> None:
-    for field, expected in requested.items():
-        if field not in reported:
-            raise ValueError(f"generation_settings missing sampler field {field}")
-        actual = reported[field]
-        # Integers (seed, top_k, repeat_last_n, mirostat) must match exactly; floats may round-trip.
-        matches = (actual == expected if isinstance(expected, int)
-                   else math.isclose(actual, expected, rel_tol=1e-6, abs_tol=1e-7))
-        if not isinstance(actual, (int, float)) or not matches:
-            raise ValueError(f"generation_settings {field}={actual!r}, requested {expected!r}")
-
-
-def _first_choice(response: dict) -> dict:
-    choices = response.get("choices") or []
-    return choices[0] if choices else {}
-
-
-def load_requests(path: str) -> tuple[str, list[dict]]:
-    """Read bytes without newline conversion; the file, including formatting, owns its hash."""
-    raw = _read_utf8(path)
-    data = json.loads(raw)
-    cases = data if isinstance(data, list) else [data]
-    if not cases:
-        raise ValueError("request file must contain at least one case")
-    labels = set()
-    for case in cases:
-        if not isinstance(case, dict) or set(case) - {"label", "maxTokens", "grammar", "messages", "stream"}:
-            raise ValueError("request case must be an object with label, maxTokens, grammar, messages")
-        label = case.get("label")
-        if not isinstance(label, str) or not label.strip() or label in labels:
-            raise ValueError("request case labels must be non-empty and unique")
-        labels.add(label)
-        if type(case.get("maxTokens")) is not int or case["maxTokens"] <= 0:
-            raise ValueError("request maxTokens must be a positive integer")
-        if "grammar" not in case or not (case["grammar"] is None or isinstance(case["grammar"], str)):
-            raise ValueError("request grammar must be GBNF text or null")
-        if isinstance(case["grammar"], str) and not case["grammar"].strip():
-            raise ValueError("request grammar must be non-empty GBNF text or null")
-        if "stream" in case and type(case["stream"]) is not bool:
-            raise ValueError("request stream must be a boolean")
-        messages = case.get("messages")
-        if not isinstance(messages, list) or not messages:
-            raise ValueError("request messages must be a non-empty list")
-        for message in messages:
-            if (not isinstance(message, dict) or set(message) != {"role", "content"}
-                    or not isinstance(message["role"], str)
-                    or message["role"] not in {"system", "user", "assistant"}
-                    or not isinstance(message["content"], str)):
-                raise ValueError("request messages require a system/user/assistant role and string content")
-    return raw, cases
-
-
-def _run_cases(args: argparse.Namespace) -> tuple[str, str, str | None, list[dict]]:
-    if args.request_file:
-        if any(getattr(args, name) is not None for name in
-               ("prompt_file", "transcript", "context", "duration", "app_user", "language")):
-            raise ValueError("--request-file cannot be combined with legacy prompt/transcript/context flags")
-        prompt, requests = load_requests(args.request_file)
-        override = _read_utf8(args.grammar_file) if args.grammar_file and args.grammar != "off" else None
-        cases = []
-        for request in requests:
-            grammar = override if args.grammar_file else request["grammar"]
-            if args.grammar == "off":
-                grammar = None
-            if args.grammar == "on" and not grammar:
-                raise ValueError("--grammar on requires GBNF in the request or --grammar-file")
-            cases.append({"label": request["label"], "messages": request["messages"],
-                          "grammar": grammar, "maxTokens": args.max_tokens if args.max_tokens is not None
-                          else request["maxTokens"]})
-        return prompt, "", None, cases
-    required = ("prompt_file", "transcript", "duration", "app_user", "language", "max_tokens")
-    missing = ["--" + name.replace("_", "-") for name in required if getattr(args, name) is None]
-    if missing:
-        raise ValueError(", ".join(missing) + " required without --request-file")
-    if not INTENTS[args.intent].get("legacy"):
-        raise ValueError(f"--intent {args.intent} requires --request-file")
-    prompt = _read_utf8(args.prompt_file)
-    grammar_mode = args.grammar or ("on" if args.grammar_file else "off")
-    if INTENTS[args.intent]["kind"] != "json" and (args.grammar_file or grammar_mode != "off"):
-        raise ValueError(f"--intent {args.intent} does not support JSON grammar")
-    if grammar_mode == "on" and not args.grammar_file:
-        raise ValueError("--grammar on requires --grammar-file")
-    grammar = _read_utf8(args.grammar_file) if grammar_mode == "on" else None
-    transcript = pathlib.Path(args.transcript).read_text(encoding="utf-8")
-    context = pathlib.Path(args.context).read_text(encoding="utf-8") if args.context else None
-    messages = build_messages(prompt, transcript, args.duration, args.app_user, args.language, context)
-    return prompt, transcript, context, [
-        {"label": None, "messages": messages, "grammar": grammar, "maxTokens": args.max_tokens}
-    ]
-
-
-def command_run(args: argparse.Namespace) -> int:
-    if args.trials < 1:
-        raise ValueError("--trials must be positive")
-    if args.parallel < 1:
-        raise ValueError("--parallel must be positive")
-    if (args.runaway_repeats < 0 or args.runaway_repeats == 1 or args.runaway_ngram < 1
-            or args.runaway_tail < args.runaway_ngram * max(2, args.runaway_repeats)):
-        raise ValueError("runaway repeats must be 0 or >=2; tail must fit repeated ngrams")
-    if min(args.n_ctx, args.batch, args.gpu_layers) <= 0 or (
-        args.max_tokens is not None and args.max_tokens <= 0
-    ):
-        raise ValueError("context, token, batch, and GPU-layer values must be positive")
-    # top_k <= 0 disables the filter in llama.cpp.
-    if (args.temperature < 0 or not 0 < args.top_p <= 1 or args.top_k < -1
-            or not 0 <= args.min_p <= 1):
-        raise ValueError("invalid sampling parameters")
-    label = args.label
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", label):
-        raise ValueError("label may contain only letters, digits, dot, underscore, and hyphen")
-    prompt, transcript, context, cases = _run_cases(args)
-    messages, grammar = cases[0]["messages"], cases[0]["grammar"]
-    kwargs = json.loads(args.chat_template_kwargs)
-    if not isinstance(kwargs, dict):
-        raise ValueError("--chat-template-kwargs must decode to an object")
-
-    key = reuse_key(args, prompt, grammar, messages, transcript, kwargs)
-    key["runaway_stop"] = {"repeats": args.runaway_repeats, "ngram": args.runaway_ngram, "tail": args.runaway_tail}
-    if args.parallel != 1:
-        key["parallel"] = args.parallel
-    if args.request_file:
-        # Preserve the old key's fields and meaning on the legacy path. Request arms cover
-        # every effective case as well as the exact source bytes (prompt_sha256).
-        key["messages_sha256"] = _sha256_text(json.dumps([c["messages"] for c in cases], ensure_ascii=False))
-        key["grammar_sha256"] = _sha256_text(json.dumps([c["grammar"] for c in cases], ensure_ascii=False))
-        key["max_tokens"] = [c["maxTokens"] for c in cases]
-        key["request_cases_sha256"] = _sha256_text(json.dumps(cases, ensure_ascii=False, sort_keys=True))
-    manifest = {
-        "label": label,
-        "reuse_key": key,
-        "reuse_key_sha256": _sha256_text(json.dumps(key, sort_keys=True)),
-    }
-    rendered_manifest = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-    if args.key_only:
-        sys.stdout.write(rendered_manifest)
-        return 0
-
-    out = pathlib.Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    results_path = out / f"{label}.runs.jsonl"
-    if results_path.exists():
-        raise FileExistsError(f"refusing to append to existing {results_path}")
-    # A manifest from an earlier run must not vouch for the records this run writes.
-    (out / f"{label}.manifest.json").unlink(missing_ok=True)
-    log_path = out / f"{label}.server.log"
-    port = _free_port()
-    command = [
-        str(pathlib.Path(args.server)),
-        "-m",
-        str(pathlib.Path(args.model)),
-        "-c",
-        str(args.n_ctx * args.parallel),
-        "-ngl",
-        str(args.gpu_layers),
-        "-b",
-        str(args.batch),
-        "-fa",
-        "on",
-        "--jinja",
-        "--port",
-        str(port),
-        "--host",
-        "127.0.0.1",
-        "-np",
-        str(args.parallel),
-        "--slots",
-    ]
-    if args.swa_full == "on":
-        command.append("--swa-full")
-
-    failed = False
-    with log_path.open("w", encoding="utf-8") as log_file:
-        process = subprocess.Popen(command, stdout=log_file, stderr=subprocess.STDOUT)
-        try:
-            url = f"http://127.0.0.1:{port}/v1/chat/completions"
-            _wait_for_completion(url, kwargs, process, args.load_timeout)
-            log_file.flush()
-            if args.require_metal:
-                _assert_metal(log_path, args.server)
-
-            slot_ids = queue.SimpleQueue()
-            for slot_id in range(args.parallel):
-                slot_ids.put(slot_id)
-            worker = threading.local()
-
-            def assign_slot() -> None:
-                worker.slot_id = slot_ids.get()
-
-            def run_trial(item: tuple) -> dict:
-                case, trial = item
-                seed = args.seed + trial - 1
-                grammar = case["grammar"]
-                sampler = _sampler_settings(args, seed)
-                body = {"messages": case["messages"], "max_tokens": case["maxTokens"],
-                        **sampler, "cache_prompt": False, "stream": True, "verbose": True,
-                        "stream_options": {"include_usage": True}, "id_slot": worker.slot_id}
-                if grammar is not None:
-                    body["grammar"] = grammar
-                if kwargs:
-                    body["chat_template_kwargs"] = kwargs
-                record = {
-                    "label": label, "intent": args.intent, "trial": trial, "seed": seed,
-                    "model_file": pathlib.Path(args.model).name, "prompt_sha256": _sha256_text(prompt),
-                    "grammar": "on" if grammar is not None else "off",
-                    "grammar_sha256": _sha256_text(grammar) if grammar is not None else None,
-                    "transcript_sha256": _sha256_text(transcript), "parallel": args.parallel,
-                    "finish": None, "content": "", "reasoning_chars": 0,
-                    "usage": None, "timings": None, "error": None,
-                    "sampler_settings": sampler, "generation_settings": None,
-                }
-                if args.request_file:
-                    record.update(input_mode="request_file", case_label=case["label"],
-                                  request_messages=case["messages"], max_tokens=case["maxTokens"])
-                if context is not None:
-                    record["app_supplied_context"] = context
-                started = time.monotonic()
-                try:
-                    response = _stream_completion(url, body, args.request_timeout, args.runaway_repeats,
-                                                  args.runaway_ngram, args.runaway_tail)
-                    choice = _first_choice(response)
-                    message = choice.get("message") or {}
-                    record.update(finish=choice.get("finish_reason"), content=message.get("content") or "",
-                                  reasoning_chars=len(message.get("reasoning_content") or ""),
-                                  usage=response.get("usage"), timings=response.get("timings"),
-                                  error=response.get("error"), generation_settings=response.get("generation_settings"),
-                                  generation_settings_source=response.get("generation_settings_source", "completion"))
-                    _verify_sampler(record["generation_settings"] or {}, sampler)
-                except Exception as error:
-                    record["error"] = str(error)
-                record["elapsed_s"] = round(time.monotonic() - started, 3)
-                return record
-
-            reported_settings = []
-            trials = ((case, trial) for case in cases for trial in range(1, args.trials + 1))
-            with results_path.open("w", encoding="utf-8") as results_file, concurrent.futures.ThreadPoolExecutor(
-                    max_workers=args.parallel, initializer=assign_slot) as executor:
-                try:
-                    for record in executor.map(run_trial, trials):
-                        failed |= record["error"] is not None or record["finish"] is None
-                        reported_settings.append(record["generation_settings"])
-                        results_file.write(json.dumps(record, ensure_ascii=False) + "\n")
-                        results_file.flush()
-                except BaseException:
-                    process.terminate()  # Unblock active HTTP reads before the pool joins.
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    raise
-        finally:
-            process.terminate()
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-    # Only a complete, error-free run gets a reuse key; a killed or failed run leaves none.
-    if not failed:
-        manifest.update(generation_settings=reported_settings, parallel=args.parallel,
-                        per_trial_speed_comparable=args.parallel == 1)
-        (out / f"{label}.manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 1 if failed else 0
-
-
-def _repetition(text: str, size: int = 12) -> tuple[int, int]:
-    words = text.split()
-    grams = collections.Counter(
-        tuple(words[index : index + size])
-        for index in range(max(0, len(words) - size + 1))
-    )
-    repeated = sum(count - 1 for count in grams.values() if count > 1)
-    return repeated, max(grams.values(), default=0)
+    for store_arg in args.store:
+        store = pathlib.Path(store_arg)
+        if not store.is_dir():
+            raise ValueError(f"--store is not a directory: {store}")
+        for directory, directories, files in os.walk(store, onerror=walk_error):
+            directories.sort()
+            for filename in sorted(files):
+                if not filename.endswith(".manifest.json"):
+                    continue
+                path = pathlib.Path(directory) / filename
+                if path.resolve() in seen:
+                    continue
+                seen.add(path.resolve())
+                stored = _manifest_key(path)
+                if ("generation_code_sha256" in requested and "evaluate_py_sha256" in stored
+                        and "generation_code_sha256" not in stored):
+                    digest = stored["evaluate_py_sha256"]
+                    equivalent = LEGACY_GENERATION_EQUIVALENTS.get(digest) if isinstance(digest, str) else None
+                    if equivalent is not None:
+                        stored = {key: value for key, value in stored.items() if key != "evaluate_py_sha256"}
+                        stored["generation_code_sha256"] = equivalent
+                if _json_equal(stored, requested):
+                    matches.append(str(path))
+    for path in matches:
+        print(path)
+    return 0 if matches else 1
 
 
 def _prompt_leaks(text: str, prompt: str | None, transcript: str, size: int = 8) -> list[str] | None:
@@ -601,14 +149,16 @@ def _h2_headings(text: str) -> list[str]:
     ]
 
 
-def _untranslated_headings(text: str, prompt: str | None) -> list[str]:
-    """H2 headings copied verbatim from the prompt, for arms whose context asks for another language."""
-    prompt_headings = {heading.casefold() for heading in _prompt_headings(prompt or "")}
+def _untranslated_headings(text: str, prompt: str | None, headings: list[str] | None = None) -> list[str]:
+    """H2 headings copied from the expected names, for arms asking for another language."""
+    prompt_headings = {heading.casefold() for heading in
+                       (_prompt_headings(prompt or "") if headings is None else headings)}
     return [heading for heading in _h2_headings(text) if heading.casefold() in prompt_headings]
 
 
 def score_content(
-    content: str, transcript: str, prompt: str | None = None, translated_headings: bool = False
+    content: str, transcript: str, prompt: str | None = None, translated_headings: bool = False,
+    headings: list[str] | None = None,
 ) -> dict:
     parsed = None
     error = None
@@ -680,13 +230,15 @@ def score_content(
         "markdown_contract": not bad_markdown,
         "title_words": len(title.split()) if isinstance(title, str) else None,
         "sections": sections,
+        **({"required_sections_source": "headings_file"} if headings is not None else {}),
         "missing_sections": (
-            [section for section in _prompt_headings(prompt) if section.casefold() not in found]
-            if prompt is not None and not translated_headings
+            [section for section in (headings if headings is not None else _prompt_headings(prompt))
+             if section.casefold() not in found]
+            if (headings is not None or prompt is not None) and not translated_headings
             else None
         ),
         "untranslated_headings": (
-            _untranslated_headings(recap_text, prompt) if translated_headings else None
+            _untranslated_headings(recap_text, prompt, headings) if translated_headings else None
         ),
         "prompt_leaks": _prompt_leaks(
             f"{title if isinstance(title, str) else ''}\n{recap_text}", prompt, transcript
@@ -750,7 +302,8 @@ def score_notes_content(
             else [section for section in required if section.casefold() not in section_counts]
         ),
         "untranslated_headings": (
-            _untranslated_headings(content, prompt) if translated_headings else None
+            _untranslated_headings(content, prompt, required if required_sections_source == "headings_file" else None)
+            if translated_headings else None
         ),
         "prompt_leaks": _prompt_leaks(content, prompt, transcript),
         "duplicate_sections": duplicate_sections,
@@ -949,9 +502,9 @@ def _check_text(content: str, plain: bool = False, **_: object) -> dict:
 
 
 def _check_summary(content: str, transcript: str, prompt: str | None, translated: bool,
-                   schema: dict | None, **kwargs: object) -> dict:
+                   schema: dict | None, headings: list[str] | None = None, **kwargs: object) -> dict:
     text, _ = _unfence(content)
-    scores = score_content(text, transcript, prompt, translated)
+    scores = score_content(text, transcript, prompt, translated, headings)
     result = _check_json(content, schema)
     result.update(scores)
     result["structurally_bad"] |= not all(scores[key] for key in
@@ -959,8 +512,11 @@ def _check_summary(content: str, transcript: str, prompt: str | None, translated
     return result
 
 
-def _check_notes(content: str, transcript: str, prompt: str | None, translated: bool, **_: object) -> dict:
-    result = score_notes_content(content, _prompt_headings(prompt or ""), "prompt" if prompt else "none",
+def _check_notes(content: str, transcript: str, prompt: str | None, translated: bool,
+                 headings: list[str] | None = None, **_: object) -> dict:
+    required = _prompt_headings(prompt or "") if headings is None else headings
+    source = "headings_file" if headings is not None else "prompt" if prompt else "none"
+    result = score_notes_content(content, required, source,
                                  prompt, transcript, translated)
     # Incidental repeats in long notes (a name and title, an agenda phrase) are a tiny share of all
     # 12-grams; a pasted paragraph or block is a large share even below the worst_12gram >= 6 loop rule.
@@ -1177,7 +733,8 @@ def _visible_text(content: str, kind: str) -> str:
 
 def check_output(intent: str, content: str, *, schema: dict | None = None,
                  messages: list[dict] | None = None, transcript: str = "", prompt: str | None = None,
-                 translated: bool = False, expect_language: str | None = None) -> dict:
+                 translated: bool = False, expect_language: str | None = None,
+                 headings: list[str] | None = None) -> dict:
     spec = INTENTS[intent]
     config = (schema or {}).get("x-eval", {})
     if not isinstance(config, dict):
@@ -1194,7 +751,8 @@ def check_output(intent: str, content: str, *, schema: dict | None = None,
     if schema is not None and kind != "xml":
         _check_schema(schema)
     scores = checker(content=content, schema=schema, transcript=transcript, prompt=prompt,
-                     translated=translated, plain=kind == "plain" or config.get("plain", False))
+                     translated=translated, headings=headings,
+                     plain=kind == "plain" or config.get("plain", False))
     if "job_check" in spec:
         job_scores = spec["job_check"](content, messages or [], schema or {}, **({"flat": flat} if spec["job_check"] is _cleanup_scores else {}))
         scores.update(job_scores)
@@ -1218,12 +776,11 @@ def check_output(intent: str, content: str, *, schema: dict | None = None,
     scores.setdefault("prompt_leaks", _prompt_leaks(content, prompt, transcript))
     scores.setdefault("untranslated_headings", None)
     if expect_language:
-        headings = _h2_headings(text)
-        wrong_headings = [heading for heading in headings
+        wrong_headings = [heading for heading in _h2_headings(text)
                           if (language := detect_language(heading)[0]) and language != expect_language]
         prompt_language = detect_language(prompt or "")[0]
         if prompt_language and prompt_language != expect_language:
-            wrong_headings.extend(_untranslated_headings(text, prompt))
+            wrong_headings.extend(_untranslated_headings(text, prompt, headings))
         scores["untranslated_headings"] = list(dict.fromkeys([*(scores["untranslated_headings"] or []), *wrong_headings]))
     duplicate_12grams, worst_12gram = _repetition(text)
     scores.setdefault("duplicate_12grams", duplicate_12grams)
@@ -1342,6 +899,17 @@ def _summarize_scores(selected: list[dict]) -> dict:
     return summary
 
 
+def _load_headings(path: str) -> dict:
+    contract = json.loads(_read_utf8(path))
+    if (not isinstance(contract, dict) or set(contract) != {"intent", "headings"}
+            or contract["intent"] not in ("summary", "notes")
+            or not isinstance(contract["headings"], list)
+            or any(not isinstance(heading, str) or not heading.strip() for heading in contract["headings"])):
+        raise ValueError(f"--headings-file {path} requires intent summary/notes and a list of non-empty heading strings")
+    # Output H2 text is stripped by _h2_headings, so the expected names must be too.
+    return {"intent": contract["intent"], "headings": [heading.strip() for heading in contract["headings"]]}
+
+
 def command_score(args: argparse.Namespace) -> int:
     request_path = getattr(args, "request_file", None)
     if request_path and (args.prompt_file or args.transcript):
@@ -1353,8 +921,9 @@ def command_score(args: argparse.Namespace) -> int:
     transcript = pathlib.Path(args.transcript).read_text(encoding="utf-8") if args.transcript else ""
     expected_transcript_hash = _sha256_text(transcript)
     prompt = _read_utf8(args.prompt_file) if args.prompt_file else None
-    if args.translated_headings and prompt is None and not request_path:
-        raise ValueError("--translated-headings requires --prompt-file or --request-file")
+    heading_contract = _load_headings(args.headings_file) if getattr(args, "headings_file", None) else None
+    if args.translated_headings and prompt is None and not request_path and heading_contract is None:
+        raise ValueError("--translated-headings requires --prompt-file, --request-file or --headings-file")
     prompt_hash = _sha256_text(prompt) if prompt is not None else None
     request_hash, cases = _request_context(args)
     schema = json.loads(_read_utf8(args.schema_file)) if getattr(args, "schema_file", None) else None
@@ -1362,6 +931,8 @@ def command_score(args: argparse.Namespace) -> int:
         raise ValueError("schema must be a JSON object")
     rows = []
     for path, line_number, record, intent in _read_records(args.results, getattr(args, "intent", None)):
+        if heading_contract is not None and heading_contract["intent"] != intent:
+            raise ValueError(f"{path}:{line_number} intent {intent!r} differs from --headings-file intent {heading_contract['intent']!r}")
         case = _record_request(record, request_hash, cases, request_path)
         if prompt_hash is not None and record.get("prompt_sha256") not in (None, prompt_hash):
             raise ValueError(f"{path}:{line_number} prompt_sha256 does not match --prompt-file {args.prompt_file}")
@@ -1373,7 +944,8 @@ def command_score(args: argparse.Namespace) -> int:
             content = ""
         scores = check_output(intent, content, schema=schema, messages=messages, transcript=evidence,
                               prompt=case_prompt, translated=args.translated_headings,
-                              expect_language=getattr(args, "expect_language", None))
+                              expect_language=getattr(args, "expect_language", None),
+                              headings=heading_contract["headings"] if heading_contract is not None else None)
         row = {
             "file": str(path), "line": line_number, "label": record["label"], "intent": intent,
             **{key: record.get(key) for key in ("trial", "seed", "prompt_sha256", "grammar", "grammar_sha256",
@@ -2038,6 +1610,9 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         first = key_of(run_argv())
         assert first == key_of(run_argv())
         key = first["reuse_key"]
+        assert first["schema_version"] == 2 and "evaluate_py_sha256" not in key
+        assert key["generation_code_sha256"] == _sha256_text(
+            _read_utf8(pathlib.Path(__file__).with_name("generate.py")))
         assert key["server_version"] == "version: 1 (abc)" and key["min_p"] == 0.0
         assert key["model_sha256"] == _sha256_text("gguf") and key["require_metal"] is True
         assert list(key["server_libraries_sha256"]) == ["libllama.dylib"]
@@ -2149,55 +1724,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    run = subparsers.add_parser("run", help="run one GGUF through llama-server")
-    source = run.add_mutually_exclusive_group(required=True)
-    source.add_argument("--prompt-file")
-    source.add_argument("--request-file", help="exact request object or list of cases; messages are sent verbatim")
-    run.add_argument("--grammar-file")
-    run.add_argument("--intent", choices=INTENTS, required=True)
-    run.add_argument("--server", required=True)
-    run.add_argument("--model", required=True)
-    run.add_argument("--label", required=True)
-    run.add_argument("--transcript")
-    run.add_argument("--context")
-    run.add_argument("--out", required=True)
-    run.add_argument("--duration")
-    run.add_argument("--app-user")
-    run.add_argument("--language")
-    run.add_argument("--trials", type=int, default=3)
-    run.add_argument("--parallel", type=int, default=1, help="concurrent llama-server slots; timings are contended above 1")
-    run.add_argument("--runaway-repeats", type=int, default=6, help="stop on repeated tail ngram; 0 disables")
-    run.add_argument("--runaway-ngram", type=int, default=12)
-    run.add_argument("--runaway-tail", type=int, default=512, help="tail size in whitespace words")
-    run.add_argument("--seed", type=int, default=20260901)
-    run.add_argument("--n-ctx", type=int, required=True)
-    run.add_argument("--max-tokens", type=int, help="override request maxTokens (required in prompt mode)")
-    run.add_argument("--batch", type=int, required=True)
-    run.add_argument("--gpu-layers", type=int, default=999)
-    run.add_argument("--swa-full", choices=("on", "off"), required=True)
-    run.add_argument("--temperature", type=float, required=True)
-    run.add_argument("--top-p", type=float, required=True)
-    run.add_argument("--top-k", type=int, required=True)
-    # llama-server otherwise applies its own min_p default (0.05), which few publishers use.
-    run.add_argument("--min-p", type=float, default=0.0)
-    run.add_argument("--presence-penalty", type=float, required=True)
-    run.add_argument("--grammar", choices=("on", "off"))
-    run.add_argument("--chat-template-kwargs", default="{}")
-    run.add_argument("--load-timeout", type=int, default=600)
-    run.add_argument("--request-timeout", type=int, default=1800)
-    run.add_argument("--require-metal", action=argparse.BooleanOptionalAction, default=True)
-    run.add_argument(
-        "--key-only",
-        action="store_true",
-        help="print the manifest reuse key and exit without starting llama-server",
-    )
-    run.set_defaults(func=command_run)
+    add_run_parser(subparsers)
+
+    find = subparsers.add_parser("find-reuse", help="find stored manifests matching a requested reuse key")
+    find.add_argument("--key", required=True, help="manifest JSON, including output from run --key-only")
+    find.add_argument("--store", required=True, action="append", help="directory to search recursively; repeatable")
+    find.set_defaults(func=command_find_reuse)
 
     score = subparsers.add_parser("score", help="mechanically score JSONL run files")
     score.add_argument("--prompt-file")
     score.add_argument("--transcript")
     score.add_argument("--request-file", help="exact request file used by run; its SHA-256 must match")
     score.add_argument("--schema-file", help="JSON schema subset, XML contract, or text/cleanup contract")
+    score.add_argument("--headings-file", help="explicit summary/notes intent and expected English H2 names as JSON")
     score.add_argument("--intent", choices=INTENTS, help="require this intent in all records")
     score.add_argument("--expect-language", choices=STOPWORDS)
     score.add_argument("--strict-language", action="store_true", help="count detected wrong language as structurally bad")

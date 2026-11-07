@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import evaluate as ev
+import generate as gen
 
 FIXTURES = Path(ev.__file__).parent / "fixtures"
 
@@ -21,7 +22,7 @@ class ReviewRegressions(unittest.TestCase):
             transcript.write_text("Invented meeting evidence.", encoding="utf-8")
             records = root / "runs.jsonl"
             base = {"label": "arm", "finish": "stop", "error": None,
-                    "reasoning_chars": 0, "transcript_sha256": ev._file_sha256(transcript)}
+                    "reasoning_chars": 0, "transcript_sha256": gen._file_sha256(transcript)}
             records.write_text("\n".join(json.dumps({**base, **row}) for row in rows), encoding="utf-8")
             argv = ["score", "--transcript", str(transcript), str(records)]
             if schema is not None:

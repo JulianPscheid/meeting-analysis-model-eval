@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import evaluate as ev
+import generate as gen
 
 FIXTURES = Path(ev.__file__).parent / 'fixtures'
 NEW_INTENTS = [name for name, spec in ev.INTENTS.items() if not spec.get('legacy')]
@@ -166,7 +167,7 @@ class Requests(unittest.TestCase):
 
     def record(self,case=0,**extra):
         value={'input_mode':'request_file','case_label':self.cases[case]['label'],
-               'request_messages':self.cases[case]['messages'],'prompt_sha256':ev._file_sha256(self.request),
+               'request_messages':self.cases[case]['messages'],'prompt_sha256':gen._file_sha256(self.request),
                'label':'arm','intent':'chat','content':'The plan is ready and we will discuss the next steps with our team.',
                'finish':'stop','reasoning_chars':0,'grammar':'off','error':None}
         value.update(extra)
@@ -214,31 +215,31 @@ class Requests(unittest.TestCase):
 
     def test_request_validation_and_overrides(self):
         args=ev.build_parser().parse_args(self.argv())
-        _,_,_,cases=ev._run_cases(args)
+        _,_,_,cases=gen._run_cases(args)
         self.assertEqual(cases[0]['messages'],self.cases[0]['messages'])
         self.assertEqual([c['maxTokens'] for c in cases],[81,93])
         args.max_tokens=200;args.grammar='off'
-        _,_,_,cases=ev._run_cases(args)
+        _,_,_,cases=gen._run_cases(args)
         self.assertEqual([c['maxTokens'] for c in cases],[200,200])
         self.assertEqual([c['grammar'] for c in cases],[None,None])
         grammar=self.root/'override.gbnf';grammar.write_text('root ::= "yes"')
         args.grammar='on';args.grammar_file=str(grammar)
-        self.assertTrue(all(c['grammar']==grammar.read_text() for c in ev._run_cases(args)[3]))
+        self.assertTrue(all(c['grammar']==grammar.read_text() for c in gen._run_cases(args)[3]))
         for change in ({'maxTokens':True},{'grammar':4},{'stream':1},{'messages':[]},
                        {'messages':[{'role':'tool','content':'x'}]},{'messages':[{'role':[],'content':'x'}]},{'label':''}):
             bad={**self.cases[0],**change};self.request.write_text(json.dumps(bad))
-            with self.assertRaises(ValueError):ev.load_requests(str(self.request))
+            with self.assertRaises(ValueError):gen.load_requests(str(self.request))
         self.request.write_text(json.dumps([self.cases[0],self.cases[0]]))
-        with self.assertRaisesRegex(ValueError,'unique'):ev.load_requests(str(self.request))
+        with self.assertRaisesRegex(ValueError,'unique'):gen.load_requests(str(self.request))
 
     def test_request_key_and_verbatim_run(self):
         (self.root/'server').write_bytes(b'server');(self.root/'model.gguf').write_bytes(b'gguf')
         args=ev.build_parser().parse_args(self.argv()+['--key-only'])
         def key():
             printed=io.StringIO()
-            with contextlib.redirect_stdout(printed): ev.command_run(args)
+            with contextlib.redirect_stdout(printed): gen.command_run(args)
             return json.loads(printed.getvalue())
-        with mock.patch.object(ev,'_host',return_value={'platform':'test'}), mock.patch.object(ev,'_command_text',return_value='version: test'):
+        with mock.patch.object(gen,'_host',return_value={'platform':'test'}), mock.patch.object(gen,'_command_text',return_value='version: test'):
             original=key();self.assertEqual(original,key())
             for field,value in [('maxTokens',82),('grammar','root ::= "x"'),('messages',[{'role':'user','content':'changed'}])]:
                 before=copy.deepcopy(self.cases)
@@ -251,10 +252,10 @@ class Requests(unittest.TestCase):
             def reply(url,body,*unused):
                 sent.append(body)
                 return {'choices':[{'finish_reason':'stop','message':{'content':'ok'}}],
-                        'generation_settings': ev._sampler_settings(args, body['seed'])}
+                        'generation_settings': gen._sampler_settings(args, body['seed'])}
             args.key_only=False
-            with mock.patch.object(ev.subprocess,'Popen'),mock.patch.object(ev,'_free_port',return_value=12345),mock.patch.object(ev,'_wait_for_completion'),mock.patch.object(ev,'_assert_metal'),mock.patch.object(ev,'_stream_completion',side_effect=reply):
-                self.assertEqual(ev.command_run(args),0)
+            with mock.patch.object(ev.subprocess,'Popen'),mock.patch.object(gen,'_free_port',return_value=12345),mock.patch.object(gen,'_wait_for_completion'),mock.patch.object(gen,'_assert_metal'),mock.patch.object(gen,'_stream_completion',side_effect=reply):
+                self.assertEqual(gen.command_run(args),0)
             self.assertEqual(len(sent),4)
             for index,body in enumerate(sent):
                 case=self.cases[index//2]
@@ -266,7 +267,7 @@ class Requests(unittest.TestCase):
                 self.assertEqual(body.get('grammar'),case['grammar'])
             records=[json.loads(line) for line in (self.root/'out/arm.runs.jsonl').read_text().splitlines()]
             self.assertEqual([r['case_label'] for r in records],['case one']*2+['case two']*2)
-            self.assertTrue(all(r['prompt_sha256']==ev._file_sha256(self.request) for r in records))
+            self.assertTrue(all(r['prompt_sha256']==gen._file_sha256(self.request) for r in records))
             manifest=json.loads((self.root/'out/arm.manifest.json').read_text())
             self.assertEqual(manifest['reuse_key_sha256'],original['reuse_key_sha256'])
             self.assertEqual(len(manifest['generation_settings']),4)
